@@ -17,6 +17,7 @@
 
 import { createContext, useContext } from 'react';
 import { supabase } from './supabase';
+import { bootMark } from './bootlog';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -151,6 +152,7 @@ export async function liveblocksAuthEndpoint(room?: string): Promise<{ token: st
     const cached = readLbToken(room, peekSessionUserId());
     if (cached) {
       setAuthHealth({ status: 'ok' });
+      bootMark('token', 'cached');
       return { token: cached };
     }
   }
@@ -181,18 +183,22 @@ export async function liveblocksAuthEndpoint(room?: string): Promise<{ token: st
     });
   } catch (e) {
     setAuthHealth({ status: 'unreachable', detail: (e as Error).message });
+    bootMark('token', 'unreachable');
     throw e;
   }
   if (res.status === 403) {
     const body = await res.json().catch(() => ({ error: 'forbidden', reason: 'access denied' })) as { error?: string; reason?: string };
     setAuthHealth({ status: 'forbidden', detail: String(body.reason || 'access denied') });
+    bootMark('token', 'forbidden');
     return { error: body.error || 'forbidden', reason: body.reason || 'access denied' };
   }
   if (!res.ok) {
     setAuthHealth({ status: 'unreachable', detail: `auth service ${res.status}` });
+    bootMark('token', `failed ${res.status}`);
     throw new Error(`liveblocks-auth failed: ${res.status}`);
   }
   setAuthHealth({ status: 'ok' });
+  bootMark('token', 'minted');
   const body = await res.json() as { token: string };
   if (body?.token) writeLbToken(room, session.user.id, body.token);
   return body;

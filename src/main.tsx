@@ -15,7 +15,12 @@ import {
   peekSessionUserId, readMembershipCache, clearLbToken, IS_TAURI,
 } from './auth';
 import { SignInScreen, InviteJoinScreen, NoAccessScreen, AuthTroubleScreen } from './AuthScreens';
-import { LiveBridge, bootFromSnapshot, clearSnapshots } from './instant';
+import { LiveBridge, loadLaunchSnapshot, clearSnapshots, type SnapshotReport } from './instant';
+import { bootMark, enableBootLog } from './bootlog';
+
+// Launch timeline (src/bootlog.ts): the first mark is "all the code has run". Imports are
+// evaluated before this line, so it measures the whole bundle — download, parse, evaluate.
+bootMark('js');
 
 // Mobile-vs-desktop router. matchMedia is reactive — rotating an iPad or resizing a
 // desktop browser across 768px hot-swaps mid-session. Overrides for testing:
@@ -56,23 +61,49 @@ const roomIdValid = ROOM_ALLOWLIST.has(roomId);
 
 // ── Instant launch (phone) ──────────────────────────────────────────────────────────────────
 // The phone shell opens on this device's last-synced copy of the room (src/instant.ts) instead
-// of a black screen, IF everything needed to skip the network is already here: a persisted
-// Supabase session, the cached membership row for that user, and a snapshot saved for that same
-// user. The real checks still run — immediately, in the background — and a signed-out or revoked
-// account is taken to the right screen and its snapshot deleted. Access was never decided on the
-// client: the token mint (and, for the members row, RLS) is the gate, and that hasn't moved.
-// Decided ONCE at boot. The desktop app, the PIP window and any first launch take the old path.
+// of a black screen. Everything that decides it is SYNCHRONOUS and local — a persisted Supabase
+// session and the cached membership row for that same user — so nothing here waits on the
+// network, IndexedDB or a timer:
+//   • session + cached membership → the gate starts INSIDE the room on that identity, and the
+//     snapshot is loaded (src/instant.ts: localStorage before the first render; IndexedDB in the
+//     background, drawn the moment it lands). The real checks — getSession, the members row, the
+//     Liveblocks token, the room itself — all start at once and run IN PARALLEL behind the
+//     screen; a signed-out or revoked account is taken to the right screen and its snapshot
+//     deleted. With no snapshot on the device the room still connects straight away instead of
+//     after the members query.
+//   • anything missing (first launch, signed out) → the old path: the gate checks first.
+// Access was never decided on the client: the token mint (and, for the members row, RLS) is the
+// gate, and that hasn't moved. Decided ONCE at boot. The desktop app and the PIP window never
+// take this path.
 const BOOT_MOBILE = !FORCE_DESKTOP && (FORCE_MOBILE || (typeof window !== 'undefined' && window.matchMedia(MOBILE_BREAKPOINT).matches));
 let instantMember: Membership | null = null;
-async function prepareInstantBoot(): Promise<void> {
-  if (!BOOT_MOBILE || !roomIdValid) return;
+const reportSnapshot = (r: SnapshotReport) => {
+  const kb = r.chars ? ` ${Math.round(r.chars / 1024)}K` : '';
+  const age = r.ageMs === undefined ? '' : r.ageMs < 3600000 ? ` ${Math.round(r.ageMs / 60000)}m old` : ` ${Math.round(r.ageMs / 3600000)}h old`;
+  bootMark('snap', `${r.lane}${kb}${age} read ${Math.round(r.ms)}ms${r.note ? ` (${r.note})` : ''}`);
+};
+function prepareInstantBoot(): void {
+  if (!BOOT_MOBILE) return;
+  enableBootLog();
+  // The page itself: when it finished arriving, and whether the service worker served it.
+  try {
+    const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    if (nav) bootMark('html', navigator.serviceWorker?.controller ? 'sw' : 'net', nav.responseEnd);
+  } catch { /* timing API unavailable */ }
+  if (!roomIdValid) return;
   if (AUTH_ENABLED) {
     const userId = peekSessionUserId();
     const member = userId ? readMembershipCache(userId) : null;
-    if (!userId || !member || member.removed_at) return;
-    if (await bootFromSnapshot(roomId, userId)) instantMember = member;
+    if (!userId || !member || member.removed_at) {
+      bootMark('path', !userId ? 'cold: no saved session' : 'cold: no cached membership');
+      return;
+    }
+    instantMember = member;
+    bootMark('path', 'instant');
+    loadLaunchSnapshot(roomId, userId, reportSnapshot);
   } else if (publicApiKey) {
-    await bootFromSnapshot(roomId, 'public');
+    bootMark('path', 'instant (public key)');
+    loadLaunchSnapshot(roomId, 'public', reportSnapshot);
   }
 }
 /** Signed out or access lost: nothing of the room may stay on the device for the next person. */
@@ -432,6 +463,7 @@ const AuthGate = () => {
       const silent = cur.k === 'member' && cur.member.user_id === session.user.id;
       if (!silent) setPhase({ k: 'checking' });
       let result = await fetchMembership(session.user.id);
+      bootMark('member', result.kind === 'member' && result.stale ? 'member (offline, cached)' : result.kind);
       // Happy-path auto-redeem: signed in + token in hand + not a member yet →
       // join silently, then re-check. Failures fall through to NoAccess where
       // the reason is visible and the paste field offers a way forward.
@@ -484,7 +516,11 @@ const AuthGate = () => {
       } catch { /* ignore */ }
     };
 
-    supabase.auth.getSession().then(({ data }) => { cleanOAuthParams(); void evaluate(data.session); });
+    supabase.auth.getSession().then(({ data }) => {
+      bootMark('session', data.session ? 'ok' : 'none');
+      cleanOAuthParams();
+      void evaluate(data.session);
+    });
 
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') {
@@ -599,16 +635,14 @@ const Root = () => {
   return <Providers member={null} />;
 };
 
-// The snapshot read is the one thing worth waiting for before the first render: it is local,
-// capped at 500ms, and it is what lets the phone skip the network entirely. Everything else
-// renders the same as before.
-void prepareInstantBoot().catch(() => {}).finally(() => {
-  ReactDOM.createRoot(document.getElementById('root')!).render(
-    <React.StrictMode>
-      <Root />
-    </React.StrictMode>
-  );
-});
+// Nothing is awaited before the first render: the instant-launch decision and the localStorage
+// snapshot are synchronous, and an IndexedDB snapshot is drawn whenever it lands.
+try { prepareInstantBoot(); } catch { /* fall back to the gate's normal checks */ }
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <Root />
+  </React.StrictMode>
+);
 
 // App-file cache for the PHONE (public/sw.js): the html, bundle, fonts and icons come from the
 // device instead of the network, so a launch costs no downloads. Production builds only, and

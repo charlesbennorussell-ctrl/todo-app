@@ -37,6 +37,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 // Instant launch: these read the device's last-synced snapshot until the room is live, and
 // queue edits made in between — see src/instant.ts (and its replay rule) before adding a write.
 import { useStorage, useMutation, useIsLive, isLive, pendingCount, whenLive, useReconnect } from './instant';
+import { bootMark, readBootLog } from './bootlog';
 import {
   DndContext, DragOverlay, MeasuringStrategy, MouseSensor, TouchSensor,
   useSensor, useSensors, useDroppable, pointerWithin,
@@ -394,6 +395,8 @@ export default function MobileApp() {
   // device instead of guessing.
   const [diag, setDiag] = useState(false);
   const holdRef = useRef<number | null>(null);
+  // Launch timeline (src/bootlog.ts): the first screen this shell commits, and from what data.
+  useEffect(() => { bootMark('app', isLive() ? 'live' : 'snapshot'); }, []);
   // Verified identity when the auth gate is on; legacy localStorage otherwise.
   const membership = useMembership();
   const currentUserShort = membership?.person_short || readUserShort();
@@ -1218,6 +1221,36 @@ export default function MobileApp() {
   );
 }
 
+// The last few launches, newest first (src/bootlog.ts): each step's time since the page started
+// loading. `app` is the one that matters to the eye — when the first screen of tasks was drawn;
+// `live` is when the room took over. Read this off the device when a launch feels slow.
+function LaunchLog() {
+  const [log] = useState(readBootLog);
+  if (!log.length) return null;
+  const fmt = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`);
+  return (
+    <div className="pb-[10px] mb-[10px] border-b border-white/10">
+      <p className="text-white text-[13px] pb-[6px]">Launches</p>
+      {log.slice(0, 5).map((r) => (
+        <div key={r.at} className="py-[4px]">
+          <div className="text-[#8a8a8a]" style={{ fontSize: 11 }}>
+            {new Date(r.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · v{r.v}
+          </div>
+          <div style={{ fontSize: 11, lineHeight: 1.5 }}>
+            {[...r.marks].sort((a, b) => a[1] - b[1]).map(([label, ms, note]) => (
+              <span key={label} className="inline-block mr-[10px]">
+                <span className="text-[#8a8a8a]">{label} </span>
+                <span className={label === 'app' ? 'text-[var(--app-accent)]' : 'text-white'}>{fmt(ms)}</span>
+                {note ? <span className="text-[#8a8a8a]"> {note}</span> : null}
+              </span>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // Layout diagnostics for the installed PWA. Reports the numbers that decide where the bottom bar
 // lands — the real safe-area insets (0 in desktop Chrome, non-zero only on device), the several
 // different "heights" iOS exposes, and the measured shell/bar rectangles. The GAP line is the
@@ -1288,7 +1321,8 @@ function DiagPanel({ onClose }: { onClose: () => void }) {
   }, []);
   return (
     <div className="fixed inset-0 z-[80] bg-black/85 flex items-center justify-center p-4" onClick={onClose}>
-      <div className="w-full max-w-[330px] rounded-[10px] bg-[#232220] p-[14px]" onClick={(e) => e.stopPropagation()}>
+      <div className="w-full max-w-[330px] max-h-[88vh] overflow-y-auto rounded-[10px] bg-[#232220] p-[14px]" onClick={(e) => e.stopPropagation()}>
+        <LaunchLog />
         <p className="text-white text-[13px] pb-[8px]">Layout diagnostics</p>
         <div className="flex flex-row justify-between gap-3 py-[2px]">
           <span className="text-[#8a8a8a]" style={{ fontSize: 11 }}>version (server)</span>

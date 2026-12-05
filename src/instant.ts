@@ -10,8 +10,9 @@
 // READING — useStorage(selector) is a drop-in for Liveblocks' hook:
 //   • live            → Liveblocks' own (non-suspense) useStorage: exactly the old behaviour;
 //   • before that     → the selector applied to the saved snapshot;
-//   • no snapshot     → suspends until live (first launch on a device, and always on the
-//                       desktop, which never primes one) — exactly what the suspense hook did.
+//   • no snapshot yet → suspends until the snapshot arrives OR the room is live, whichever is
+//                       first (a first launch on a device, and always on the desktop, which never
+//                       primes one, simply waits for live — what the suspense hook did).
 // "Live" flips only once Storage has loaded AND every edit made in the meantime has been
 // replayed into it, so the screen never shows live data minus your own edits.
 //
@@ -30,6 +31,7 @@
 // already received and used.
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import { useRoom, useStorage as useLbStorage, useMutation as useLbMutation } from '@liveblocks/react';
+import { bootMark } from './bootlog';
 
 type Root = Record<string, unknown>;
 type MutationCtx = {
@@ -49,9 +51,17 @@ const emit = () => listeners.forEach((l) => l());
 const subscribe = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
 let resolveLive: () => void = () => {};
 const livePromise = new Promise<void>((resolve) => { resolveLive = resolve; });
+// Something to draw: the snapshot OR live data. What a reader with nothing to show waits on.
+let resolveReady: () => void = () => {};
+const readyPromise = new Promise<void>((resolve) => { resolveReady = resolve; });
 
-/** Seed the snapshot the UI renders from until the room is live. */
-export function primeSnapshot(root: Root): void { snapRoot = root; emit(); }
+/** Seed the snapshot the UI renders from until the room is live. Ignored once live. */
+export function primeSnapshot(root: Root): void {
+  if (live) return;
+  snapRoot = root;
+  emit();
+  resolveReady();
+}
 export function hasSnapshot(): boolean { return snapRoot !== null; }
 export function isLive(): boolean { return live; }
 export function pendingCount(): number { return pending.length; }
@@ -83,8 +93,8 @@ export function useStorage<T>(selector: (root: any) => T): T {
   const snapValue = useSyncExternalStore(subscribe, getSnap, getSnap);
   if (isLiveNow) return liveValue as T;
   if (snapRoot) return snapValue;
-  // Nothing saved to show: behave like the suspense hook did.
-  throw livePromise;
+  // Nothing to show yet: suspend until the snapshot lands or the room goes live.
+  throw readyPromise;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -136,15 +146,17 @@ function goLive(room: RoomLike): void {
     });
   }
   live = true;
+  bootMark('live', queue.length ? `${queue.length} replayed` : undefined);
   emit();
   resolveLive();
+  resolveReady();
 }
 
 /**
  * Mount once inside RoomProvider, OUTSIDE any Suspense boundary. Flips the app live when Storage
- * loads (replaying queued edits first) and — given a persistKey — keeps this device's snapshot
- * fresh: once on load, then debounced on every change, and immediately when the app is hidden
- * (iOS may kill a backgrounded app without another chance).
+ * loads (replaying queued edits first) and — given a persistKey — keeps this device's launch
+ * snapshot fresh: once on load, then debounced on every change, and immediately when the app is
+ * hidden (iOS may kill a backgrounded app without another chance).
  */
 export function LiveBridge({ persistKey }: { persistKey: { roomId: string; userId: string } | null }) {
   const room = useRoom();
@@ -154,6 +166,8 @@ export function LiveBridge({ persistKey }: { persistKey: { roomId: string; userI
     let cancelled = false;
     let unsub: (() => void) | null = null;
     let timer = 0;
+    // A fresh mount is a fresh sign-in: a sign-out's write block no longer applies.
+    if (roomId && userId) writesBlocked = false;
     const save = () => {
       timer = 0;
       const r = room.getStorageSnapshot();
@@ -161,7 +175,7 @@ export function LiveBridge({ persistKey }: { persistKey: { roomId: string; userI
       // (Cast: this room's Storage type doesn't satisfy Liveblocks' LSON constraint, which
       // strips LiveObject's methods from the inferred type. The runtime object has them.)
       const root = (r as unknown as { toImmutable: () => Root }).toImmutable();
-      void writeSnapshot({ v: 1, roomId, userId, savedAt: Date.now(), root }).catch(() => {});
+      void writeLaunchSnapshot(roomId, userId, root).catch(() => {});
     };
     const schedule = () => { if (!timer) timer = window.setTimeout(save, 1200); };
     const onHide = () => {
@@ -197,14 +211,47 @@ export function useReconnect(): () => void {
   return useCallback(() => room.reconnect(), [room]);
 }
 
-// ── The snapshot store (IndexedDB) ──────────────────────────────────────────────────────────
-// A CACHE, not a backup: main.tsx's clearLocalCache() deletes it with the other caches, which is
-// right — the room is the source of truth. (The backup store is `ctrl-project-backups`, which
-// nothing here touches.)
-type Snapshot = { v: 1; roomId: string; userId: string; savedAt: number; root: Root };
+// ── The launch snapshot ─────────────────────────────────────────────────────────────────────
+// A CACHE, not a backup — the room is the source of truth. (The backup store is
+// `ctrl-project-backups`, which nothing here touches.)
+//
+// WHAT: the room minus the desktop's Focus-mode data (every `focus*` key: briefs, subtasks,
+// image metadata, references, folders). The phone never reads those, and they are most of the
+// bytes. Everything else is kept, so a setting the phone starts reading later is already in it.
+//
+// WHERE, by size — one JSON string either way:
+//   • localStorage, when it fits LS_BUDGET. Read SYNCHRONOUSLY before the first render, so the
+//     first frame React draws already holds the tasks. The normal case.
+//   • IndexedDB, when it doesn't (and the v1 copies earlier builds kept there). Read in the
+//     background; the screen waits for it OR the live room, whichever answers first.
+//
+// NO TIMEOUTS. v0.7.22 raced the IndexedDB read against 500 ms and, when the read lost — as it
+// can on an iPhone's first IndexedDB access after a cold start — THREW THE SNAPSHOT AWAY and took
+// the whole sequential network path instead: session refresh → members query → token mint →
+// Storage download. That was the 10–15 s "instant" launch.
+type SnapshotV1 = { v: 1; roomId: string; userId: string; savedAt: number; root: Root };
+type SnapshotV2 = { v: 2; roomId: string; userId: string; savedAt: number; json: string };
+type LsEnvelope = { v: 2; roomId: string; userId: string; savedAt: number; root: Root };
+
+const LS_KEY = 'ctrl-launch-snapshot';
+// Chars. WebKit allows ~5 MB of localStorage per origin and counts a string with any non-Latin-1
+// character at 2 bytes/char, so 1.5 M chars stays at or under 3 MB worst case — leaving room for
+// the Supabase session, whose refreshed copy must ALWAYS be writable (a failed write there would
+// sign the phone out at its next launch).
+const LS_BUDGET = 1_500_000;
 const DB_NAME = 'ctrl-room-cache';
 const STORE = 'snapshots';
 let dbPromise: Promise<IDBDatabase> | null = null;
+// Set by clearSnapshots(): a debounced save still in flight must not write the room back to a
+// device that has just signed out. Lifted when a LiveBridge mounts for the next sign-in.
+let writesBlocked = false;
+let idbSwept = false;
+
+const phoneSlice = (root: Root): Root => {
+  const out: Root = {};
+  for (const k of Object.keys(root)) if (!k.startsWith('focus')) out[k] = root[k];
+  return out;
+};
 
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
@@ -223,52 +270,89 @@ function openDb(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
-async function readSnapshot(roomId: string): Promise<Snapshot | null> {
+async function idbGet(roomId: string): Promise<SnapshotV1 | SnapshotV2 | null> {
   const db = await openDb();
-  return new Promise<Snapshot | null>((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(roomId);
-    req.onsuccess = () => resolve((req.result as Snapshot | undefined) ?? null);
+    req.onsuccess = () => resolve((req.result as SnapshotV1 | SnapshotV2 | undefined) ?? null);
     req.onerror = () => reject(req.error);
   });
 }
 
-async function writeSnapshot(s: Snapshot): Promise<void> {
+async function idbWrite(fn: (store: IDBObjectStore) => void): Promise<void> {
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put(s, s.roomId);
+    fn(tx.objectStore(STORE));
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
 }
 
+/** Save the launch snapshot: localStorage when it fits, IndexedDB when it doesn't. */
+export async function writeLaunchSnapshot(roomId: string, userId: string, fullRoot: Root): Promise<void> {
+  if (writesBlocked) return;
+  const json = JSON.stringify(phoneSlice(fullRoot));
+  const savedAt = Date.now();
+  if (json.length <= LS_BUDGET) {
+    try {
+      window.localStorage.setItem(LS_KEY, `{"v":2,"roomId":${JSON.stringify(roomId)},"userId":${JSON.stringify(userId)},"savedAt":${savedAt},"root":${json}}`);
+      // Retire the IndexedDB copy (once a session) so a stale one can't outlive this.
+      if (!idbSwept) { idbSwept = true; void idbWrite((s) => s.delete(roomId)).catch(() => {}); }
+      return;
+    } catch { /* quota — fall through to IndexedDB */ }
+  }
+  try { window.localStorage.removeItem(LS_KEY); } catch { /* ignore */ }
+  const record: SnapshotV2 = { v: 2, roomId, userId, savedAt, json };
+  await idbWrite((s) => s.put(record, roomId));
+}
+
 /** Forget every saved snapshot — on sign-out or lost access, so the next person sees nothing. */
 export async function clearSnapshots(): Promise<void> {
+  writesBlocked = true;
+  try { window.localStorage.removeItem(LS_KEY); } catch { /* ignore */ }
+  try { await idbWrite((s) => s.clear()); } catch { /* nothing saved, or IndexedDB unavailable */ }
+}
+
+export type SnapshotReport = { lane: 'ls' | 'idb' | 'none'; ms: number; chars?: number; ageMs?: number; note?: string };
+
+function readLsSnapshot(roomId: string, userId: string): { root: Root; chars: number; savedAt: number } | null {
+  let raw: string | null = null;
+  try { raw = window.localStorage.getItem(LS_KEY); } catch { return null; }
+  if (!raw) return null;
   try {
-    const db = await openDb();
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).clear();
-      tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
-    });
-  } catch { /* nothing saved, or IndexedDB unavailable */ }
+    const s = JSON.parse(raw) as LsEnvelope;
+    if (s?.v !== 2 || s.roomId !== roomId || s.userId !== userId || !s.root || typeof s.root !== 'object') return null;
+    return { root: s.root, chars: raw.length, savedAt: s.savedAt };
+  } catch { return null; }
 }
 
 /**
- * Load this user's snapshot of `roomId` and prime the store with it. Gives up after `timeoutMs`
- * — IndexedDB on iOS occasionally hangs on open, and the old path is always there to fall back on.
+ * Load this user's launch snapshot of `roomId` and prime the store with it. The localStorage lane
+ * completes before this returns, so a render right after it draws the tasks; the IndexedDB lane
+ * primes the store whenever its read lands (unless the room went live first). Never blocks and
+ * never gives up on a slow read. `report` hears how it went, for the launch timeline.
  */
-export async function bootFromSnapshot(roomId: string, userId: string, timeoutMs = 500): Promise<boolean> {
-  try {
-    const snap = await Promise.race([
-      readSnapshot(roomId),
-      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), timeoutMs)),
-    ]);
-    if (!snap || snap.v !== 1 || snap.roomId !== roomId || snap.userId !== userId || !snap.root) return false;
-    primeSnapshot(snap.root);
-    return true;
-  } catch {
-    return false;
+export function loadLaunchSnapshot(roomId: string, userId: string, report?: (r: SnapshotReport) => void): void {
+  const t0 = performance.now();
+  const ls = readLsSnapshot(roomId, userId);
+  if (ls) {
+    primeSnapshot(ls.root);
+    report?.({ lane: 'ls', ms: performance.now() - t0, chars: ls.chars, ageMs: Date.now() - ls.savedAt });
+    return;
   }
+  if (typeof indexedDB === 'undefined') { report?.({ lane: 'none', ms: 0, note: 'no indexedDB' }); return; }
+  void idbGet(roomId).then((s) => {
+    const ms = performance.now() - t0;
+    if (!s || s.roomId !== roomId || s.userId !== userId) { report?.({ lane: 'none', ms, note: s ? 'other user' : undefined }); return; }
+    let root: Root | null = null;
+    let chars: number | undefined;
+    if (s.v === 2 && typeof s.json === 'string') { root = JSON.parse(s.json) as Root; chars = s.json.length; }
+    else if (s.v === 1 && s.root) root = s.root;
+    if (!root) { report?.({ lane: 'none', ms, note: 'unreadable' }); return; }
+    const late = live;
+    primeSnapshot(root);
+    report?.({ lane: 'idb', ms, chars, ageMs: Date.now() - s.savedAt, note: late ? 'after live' : undefined });
+  }).catch(() => report?.({ lane: 'none', ms: performance.now() - t0, note: 'error' }));
 }

@@ -6,11 +6,13 @@
 //                                    window.__lb.finishLoad()
 //   ?instant=1     open on a launch snapshot: an OLDER copy of the room (t1 renamed
 //                  "… (snapshot)", t2 missing) so the hand-off to live data is visible
-//   ?instant=idb   open on the snapshot saved in this origin's IndexedDB (see ?persist)
-//   ?persist=1     keep that IndexedDB snapshot fresh, as the phone does
+//   ?instant=saved open on the launch snapshot saved in this origin (localStorage, or IndexedDB
+//                  when it is too big; see ?persist), loaded exactly as main.tsx does on the phone
+//                  (`idb` is accepted as the old name)
+//   ?persist=1     keep that launch snapshot fresh, as the phone does
 import { Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import { LiveBridge, primeSnapshot, bootFromSnapshot, pendingCount, isLive } from '../src/instant';
+import { LiveBridge, primeSnapshot, loadLaunchSnapshot, pendingCount, isLive } from '../src/instant';
 import App from '../src/App';
 import MobileApp from '../src/MobileApp';
 import '../src/index.css';
@@ -96,7 +98,7 @@ const persist = params.has('persist');
 const MOCK_KEY = { roomId: 'mock-room', userId: 'mock-user' };
 
 async function boot() {
-  if (instant === 'idb') console.log('[mock] booted from IndexedDB:', await bootFromSnapshot(MOCK_KEY.roomId, MOCK_KEY.userId));
+  if (instant === 'saved' || instant === 'idb') loadLaunchSnapshot(MOCK_KEY.roomId, MOCK_KEY.userId, (r) => console.log('[mock] launch snapshot:', JSON.stringify(r)));
   else if (instant) {
     const snap = structuredClone(__root()) as { tasks: Task[] } & Record<string, unknown>;
     snap.tasks = snap.tasks
