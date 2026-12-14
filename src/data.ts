@@ -243,3 +243,50 @@ export function addDaysToDate(d: Date, n: number): Date { const x = new Date(d);
 export function dateToISO(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
+// 'YYYY-MM-DD' → local midnight (never `new Date(iso)`, which reads it as UTC).
+export function isoToDate(iso: string): Date { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d); }
+
+// ─── Date ranges ─────────────────────────────────────────────────────────────────────────────
+// A task with BOTH a startDate and a deadline is a RANGE, and the timeline places it by its
+// START: out on that day while the start is still ahead, then in Today from the start onward.
+// The start is the day the work comes onto your radar; the deadline is when it is due. A deadline
+// alone places the task on the deadline. (The distribution, the Today band and both surfaces'
+// drop handlers all ask this one function.)
+export function anchorOf(t: { startDate?: string; deadline?: string }): string | undefined {
+  return t.startDate && t.deadline ? t.startDate : t.deadline;
+}
+
+// How many days before its deadline a PUSHED range comes back into Today.
+export const RANGE_RETURN_DAYS = 2;
+
+/**
+ * Where a date RANGE lands when it is dropped on a day — every calendar and Focus drag, and the
+ * phone's day tabs and Move chips.
+ *
+ *  - Where it already sits, or EARLIER: the start moves there (pulled in). A range that has
+ *    already begun, dropped back on Today, keeps its start: that is a reorder, not a reschedule.
+ *  - LATER, up to its deadline: a PUSH. The deadline stays put and the start goes to
+ *    RANGE_RETURN_DAYS before it — or to the drop day, if that is later still. So the task leaves
+ *    Today, and comes back into it on its own as the deadline closes in. Inside that window a push
+ *    moves it a day at a time, and once the start would reach the deadline it is a single date.
+ *  - PAST its deadline: the deadline moves there — the reschedule a single date gets — and the
+ *    range collapses onto that day.
+ *
+ * Nothing here writes a section: coming back into Today is the distribution placing the task by
+ * its (new) start, the same way an arrived deadline shows on Today. Pure — the drop handlers call
+ * it on the task as they read it inside their mutation.
+ */
+export function rangeDropDates(t: { startDate?: string; deadline?: string }, dropIso: string, todayIso: string): { startDate: string | undefined; deadline: string } {
+  const start = t.startDate ?? '';
+  const end = t.deadline ?? '';
+  if (!start || !end || start >= end || dropIso > end) return { startDate: undefined, deadline: dropIso };
+  const sits = start > todayIso ? start : todayIso;
+  let next: string;
+  if (dropIso <= sits) {
+    next = start <= todayIso && dropIso <= todayIso ? start : dropIso;
+  } else {
+    const back = dateToISO(addDaysToDate(isoToDate(end), -RANGE_RETURN_DAYS));
+    next = dropIso > back ? dropIso : back;
+  }
+  return next < end ? { startDate: next, deadline: end } : { startDate: undefined, deadline: end };
+}

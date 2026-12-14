@@ -5,11 +5,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 // Instant launch: works before the room is live (queues the write) — see src/instant.ts.
 import { useMutation } from './instant';
-import { motion } from 'motion/react';
-import { ChevronLeft, ChevronRight, Plus, X } from 'lucide-react';
+import { Plus, X } from 'lucide-react';
 import type { Task, Project, Client, Person, ListId, SectionId } from './data';
 import { LIST_TITLES, LISTS, PERSONAL_CLIENT_ID, addDaysToDate, dateToISO } from './data';
-import { Capsule, CapsuleKnob, CapsuleTrack, type Feel } from './Capsules';
+import { Capsule, CapsuleTrack, type Feel } from './Capsules';
+import { RangeCalendar } from './RangeCalendar';
 
 // The four sections, in the order every switcher shows them. Hold is parked, not a day: its
 // pane is sourced straight from the section and its drop token is 'HOLD@' rather than a date.
@@ -420,6 +420,13 @@ function chipDate(iso: string): string {
   if (isNaN(date.getTime())) return iso;
   return `${date.toLocaleDateString('en-US', { weekday: 'short' })} ${d} ${date.toLocaleDateString('en-US', { month: 'short' })}`;
 }
+// "3 – 12 Sep", "28 Sep – 3 Oct" — a start-to-deadline range, short enough for one capsule.
+function chipRange(start: string, end: string): string {
+  const [, sm, sd] = start.split('-').map(Number);
+  const [, em, ed] = end.split('-').map(Number);
+  const mon = (iso: string) => new Date(iso + 'T00:00:00').toLocaleDateString('en-US', { month: 'short' });
+  return sm === em ? `${sd} – ${ed} ${mon(end)}` : `${sd} ${mon(start)} – ${ed} ${mon(end)}`;
+}
 
 
 /** Create a client by name; returns its id. Liveblocks-backed, so any surface can use it. */
@@ -500,63 +507,6 @@ export function PanelSection({ label, open, onToggle, onCreate, createPlaceholde
   );
 }
 
-// The desktop's deadline picker: a month grid, always open. The selected day is an accent disc
-// that scales and fades in under the day (the same knob as the capsules'); clicking the selected
-// day clears the deadline. Six rows always, so the grid never changes height between months.
-const DOW = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
-const CAL_SPRING = { type: 'spring' as const, stiffness: 520, damping: 34, mass: 0.9 };
-function isoToDate(iso: string): Date { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d); }
-
-export function MonthCalendar({ value, onChange, todayIso }: { value: string; onChange: (iso: string) => void; todayIso: string }) {
-  const [month, setMonth] = useState(() => { const d = isoToDate(value || todayIso); return new Date(d.getFullYear(), d.getMonth(), 1); });
-  // Follow the value into its month when it is set from outside (a capsule).
-  useEffect(() => {
-    if (!value) return;
-    const d = isoToDate(value);
-    if (isNaN(d.getTime())) return;
-    setMonth((cur) => (cur.getFullYear() === d.getFullYear() && cur.getMonth() === d.getMonth()) ? cur : new Date(d.getFullYear(), d.getMonth(), 1));
-  }, [value]);
-  const first = new Date(month.getFullYear(), month.getMonth(), 1);
-  const start = addDaysToDate(first, -first.getDay());
-  const cells = [...Array(42)].map((_, i) => {
-    const d = addDaysToDate(start, i);
-    return { iso: dateToISO(d), day: d.getDate(), inMonth: d.getMonth() === month.getMonth() };
-  });
-  const label = month.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-  const step = (n: number) => setMonth(new Date(month.getFullYear(), month.getMonth() + n, 1));
-  return (
-    <div className="flex flex-col gap-[8px] select-none max-w-[300px]">
-      <div className="flex flex-row items-center justify-between px-[6px]">
-        <button type="button" aria-label="Previous month" onClick={() => step(-1)} className="text-[#656464] hover:text-white transition-colors p-1 -m-1"><ChevronLeft size={14} /></button>
-        <span className="text-[13px] text-[#a8a8a8]">{label}</span>
-        <button type="button" aria-label="Next month" onClick={() => step(1)} className="text-[#656464] hover:text-white transition-colors p-1 -m-1"><ChevronRight size={14} /></button>
-      </div>
-      <div className="grid grid-cols-7 gap-y-[2px] text-center">
-        {DOW.map((d, i) => <div key={`dow-${i}`} className="h-[22px] flex items-center justify-center text-[11px] text-[#5e5e5e]">{d}</div>)}
-        {cells.map((c) => {
-          const selected = c.iso === value;
-          const today = c.iso === todayIso;
-          return (
-            <div key={c.iso} className="h-[36px] flex items-center justify-center">
-              <motion.button
-                type="button"
-                whileTap={{ scale: 0.88 }}
-                transition={CAL_SPRING}
-                onClick={() => onChange(selected ? '' : c.iso)}
-                className={`relative h-[32px] w-[32px] rounded-full flex items-center justify-center text-[13px] transition-colors ${selected ? 'text-white' : today ? 'text-[var(--app-accent)]' : c.inMonth ? 'text-white hover:bg-white/10' : 'text-[#4a4a4a] hover:bg-white/[0.04]'}`}
-                style={{ isolation: 'isolate', transitionDuration: '240ms' }}
-              >
-                <CapsuleKnob active={selected} feel="spring" color="var(--app-accent)" />
-                {c.day}
-              </motion.button>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 // Full task panel — the desktop AddModal's field set, laid out for a phone. Used BOTH for
 // creating (bottom "+") and for editing (the card sheet's "Edit"), so the two can never drift.
 //
@@ -576,7 +526,7 @@ export function ComposeSheet({ listSequence, projects, clients, people, currentU
   editingTask?: Task | null;
   onCreate: (payload: {
     title: string; list: ListId; section: SectionId;
-    projectId?: string; clientId?: string; deadline?: string;
+    projectId?: string; clientId?: string; deadline?: string; startDate?: string;
     assignees?: string[]; milestone?: boolean;
   }, keepOpen: boolean) => void;
   onUpdate: (id: string, patch: Partial<Task>) => void;
@@ -587,7 +537,7 @@ export function ComposeSheet({ listSequence, projects, clients, people, currentU
   maxWidth?: number;
   /** Which surface is showing this. Desktop: a centred floating panel, spring-driven knobs,
    *  and the month calendar exposed under the deadline row when the window is tall enough.
-   *  Phone: a bottom sheet, quintic knobs, Material ripples. */
+   *  Phone: a bottom sheet, quintic knobs; its calendar opens from the Date capsule. */
   surface?: 'phone' | 'desktop';
 }) {
   const isEdit = !!editingTask;
@@ -595,7 +545,7 @@ export function ComposeSheet({ listSequence, projects, clients, people, currentU
   const feel: Feel = desktop ? 'spring' : 'quintic';
   // DESKTOP, ONE COLUMN. The month calendar is exposed under the deadline capsules when the
   // window has the height for it. When it doesn't — the body would have to scroll — the row
-  // falls back to the phone's language: the Date capsule and the native pop-up picker.
+  // falls back to the phone's language: a Date capsule that opens the same calendar inline.
   // Measured, not guessed: after every render with the calendar open, an overflowing body flips
   // to the compact row in a layout effect (before paint, so nothing flashes); a window resize
   // tries the calendar again the same way.
@@ -625,6 +575,11 @@ export function ComposeSheet({ listSequence, projects, clients, people, currentU
   const [projectId, setProjectId] = useState(editingTask?.projectId ?? '');
   const [assignees, setAssignees] = useState<string[]>(editingTask?.assignees ?? (currentUserShort ? [currentUserShort] : []));
   const [deadline, setDeadline] = useState(editingTask?.deadline ?? '');
+  // The range's first day — only ever alongside a deadline, and only before it.
+  const [startDate, setStartDate] = useState(
+    editingTask?.startDate && editingTask.deadline && editingTask.startDate < editingTask.deadline ? editingTask.startDate : ''
+  );
+  const setDates = (s: string | undefined, d: string | undefined) => { setDeadline(d ?? ''); setStartDate(d && s && s < d ? s : ''); };
   const [milestone, setMilestone] = useState(editingTask?.type === 'scheduled');
   const [addedCount, setAddedCount] = useState(0);
   const [openLabel, setOpenLabel] = useState<string | null>(null);
@@ -682,6 +637,7 @@ export function ComposeSheet({ listSequence, projects, clients, people, currentU
       projectId: projectId || undefined,
       clientId: owner ?? (clientId || undefined),
       deadline: deadline || undefined,
+      startDate: deadline && startDate ? startDate : undefined,
       assignees,
       milestone,
     };
@@ -697,7 +653,7 @@ export function ComposeSheet({ listSequence, projects, clients, people, currentU
       onUpdate(editingTask.id, {
         title: p.title, type: milestone ? 'scheduled' : 'todo',
         list: p.list, section: p.section,
-        projectId: p.projectId, clientId: p.clientId, deadline: p.deadline, assignees: p.assignees,
+        projectId: p.projectId, clientId: p.clientId, deadline: p.deadline, startDate: p.startDate, assignees: p.assignees,
       });
       onClose();
       return;
@@ -716,40 +672,33 @@ export function ComposeSheet({ listSequence, projects, clients, people, currentU
   const toggleLabel = (k: string) => setOpenLabel((v) => (v === k ? null : k));
 
   // The Deadline capsules are ONE single-select group whose value is the deadline: None, Today,
-  // +1 wk, or a custom date — the phone's native picker, the desktop's calendar.
+  // +1 wk, or a custom date or range — picked in the calendar under them. A preset is a single
+  // date, so choosing one drops any start.
   const weekIso = dateToISO(addDaysToDate(anchor, 7));
-  const deadlineKey = !deadline ? 'none' : deadline === isos[0] ? 'today' : deadline === weekIso ? 'week' : 'custom';
+  const deadlineKey = !deadline ? 'none' : startDate ? 'custom' : deadline === isos[0] ? 'today' : deadline === weekIso ? 'week' : 'custom';
+  const customLabel = !deadline ? '' : startDate ? chipRange(startDate, deadline) : chipDate(deadline);
+  // Phone (and a desktop window too short for the always-open calendar): the Date capsule opens
+  // the calendar in place, under the row — open from the start when the task already has a
+  // custom date or range. It is the same calendar; the body scrolls to show it.
+  const [calShown, setCalShown] = useState(deadlineKey === 'custom');
+  const calRef = useRef<HTMLDivElement | null>(null);
+  const showCalendar = calendarOpen || calShown;
+  useEffect(() => {
+    if (calShown && !calendarOpen) calRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [calShown]);
   const deadlineSection = (
     <PanelSection label="Deadline" feel={feel}>
-      <Capsule active={deadlineKey === 'none'} onClick={() => setDeadline('')}>None</Capsule>
-      <Capsule active={deadlineKey === 'today'} onClick={() => setDeadline(isos[0])}>Today</Capsule>
-      <Capsule active={deadlineKey === 'week'} onClick={() => setDeadline(weekIso)}>+1 wk</Capsule>
+      <Capsule active={deadlineKey === 'none'} onClick={() => setDates(undefined, undefined)}>None</Capsule>
+      <Capsule active={deadlineKey === 'today'} onClick={() => setDates(undefined, isos[0])}>Today</Capsule>
+      <Capsule active={deadlineKey === 'week'} onClick={() => setDates(undefined, weekIso)}>+1 wk</Capsule>
       {calendarOpen ? (
         // The calendar below these is the picker; this capsule only NAMES a day chosen there.
-        deadlineKey === 'custom' && <Capsule active>{chipDate(deadline)}</Capsule>
+        deadlineKey === 'custom' && <Capsule active>{customLabel}</Capsule>
       ) : (
-        // The phone's picker is the native one — and the desktop's too when the window is too
-        // short for the calendar. The capsule is sized by its LABEL — "Date" until a day outside
-        // the presets is picked, then that day — and the date field itself is an invisible layer
-        // over it: type=date brings its own intrinsic width and chrome on every engine, and
-        // letting it size the capsule put it on a line of its own. A tap anywhere on the capsule
-        // opens the picker (on the desktop that takes showPicker(): a click only focuses a date
-        // field there). Its knob appears under it like under any other capsule.
-        <span
-          className={`${CHIP_BASE} relative bg-transparent ${deadlineKey === 'custom' ? 'text-white' : 'text-[#656464]'}`}
-          style={{ isolation: 'isolate', transition: 'color 240ms cubic-bezier(0.2, 0, 0, 1)', WebkitTapHighlightColor: 'transparent' }}
-        >
-          <CapsuleKnob active={deadlineKey === 'custom'} feel={feel} color={SHEET_BG} />
-          {deadlineKey === 'custom' ? chipDate(deadline) : 'Date'}
-          <input
-            type="date"
-            aria-label="Deadline"
-            value={deadline}
-            onChange={(e) => setDeadline(e.target.value)}
-            onClick={desktop ? (e) => { try { (e.currentTarget as HTMLInputElement & { showPicker?: () => void }).showPicker?.(); } catch { /* not supported: the field still takes typed dates */ } } : undefined}
-            className="absolute inset-0 w-full h-full opacity-0 appearance-none cursor-pointer"
-          />
-        </span>
+        // Names the custom date or range once there is one; either way it opens and closes the
+        // calendar under the row.
+        <Capsule active={deadlineKey === 'custom'} onClick={() => setCalShown((v) => !v)}>{deadlineKey === 'custom' ? customLabel : 'Date'}</Capsule>
       )}
     </PanelSection>
   );
@@ -850,11 +799,19 @@ export function ComposeSheet({ listSequence, projects, clients, people, currentU
         </PanelSection>
 
         {deadlineSection}
-        {calendarOpen && (
-          // The desktop has the room: the calendar sits under the deadline capsules, always open,
-          // and is the picker for any day they don't name.
-          <div className="pb-[22px] -mt-[4px]">
-            <MonthCalendar value={deadline} onChange={setDeadline} todayIso={isos[0]} />
+        {showCalendar && (
+          // Under the deadline capsules: always open on a desktop that has the room, opened by the
+          // Date capsule otherwise. Click a day for the deadline; drag the pill's arrow back to the
+          // day the work starts.
+          <div ref={calRef} className="pb-[22px] -mt-[4px]">
+            <RangeCalendar
+              start={startDate || undefined}
+              end={deadline || undefined}
+              onChange={setDates}
+              todayIso={isos[0]}
+              touch={!desktop}
+              style={desktop ? { maxWidth: 372 } : undefined}
+            />
           </div>
         )}
 

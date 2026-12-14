@@ -48,7 +48,7 @@ import { CSS } from '@dnd-kit/utilities';
 import { List, FolderTree, SquareKanban, Plus, Trash2, Pencil, X } from 'lucide-react';
 import { MdOutlineCalendarMonth } from 'react-icons/md';
 import type { Task, Project, Client, Person, ListId, SectionId } from './data';
-import { LIST_TITLES, LISTS, PERSONAL_CLIENT_ID, formatDeadline, isLateDeadline, todayISO } from './data';
+import { LIST_TITLES, LISTS, PERSONAL_CLIENT_ID, anchorOf, formatDeadline, isLateDeadline, rangeDropDates, todayISO } from './data';
 import { useMembership, projectAllowed } from './auth';
 import {
   computeCalendarDistribution, makeCpCompare, todayBandOf, applyTodayOrder, TaskCheckbox, Arrowhead, DeadlineArrow,
@@ -457,10 +457,11 @@ export default function MobileApp() {
     const next = patch.title === undefined ? patch : { ...patch, title: convertTitle(patch.title) };
     setTasks((prev) => prev.map((t) => {
       if (t.id !== id) return t;
-      // Same rule as the desktop's updateTask: leaving the Today band — by section, deadline or
-      // category — gives up the hand-placed spot there (see todayRank in data.ts).
+      // Same rule as the desktop's updateTask: leaving the Today band — by section, deadline, a
+      // range's start or category — gives up the hand-placed spot there (see todayRank in data.ts).
       const leftBand = ('section' in patch && patch.section !== t.section)
         || ('deadline' in patch && patch.deadline !== t.deadline)
+        || ('startDate' in patch && patch.startDate !== t.startDate)
         || ('list' in patch && patch.list !== t.list);
       return leftBand ? { ...t, ...next, todayRank: undefined } : { ...t, ...next };
     }));
@@ -478,7 +479,7 @@ export default function MobileApp() {
   /** Create a task with the desktop's full field set. Appends to the bottom of its bucket. */
   const createTask = useCallback((p: {
     title: string; list: ListId; section: SectionId;
-    projectId?: string; clientId?: string; deadline?: string;
+    projectId?: string; clientId?: string; deadline?: string; startDate?: string;
     assignees?: string[]; milestone?: boolean;
   }) => {
     const id = newId();
@@ -499,6 +500,7 @@ export default function MobileApp() {
         projectId: p.projectId,
         clientId: p.clientId,
         deadline: p.deadline,
+        startDate: p.startDate,
         createdAt: Date.now(),
       }];
     });
@@ -543,17 +545,28 @@ export default function MobileApp() {
       const src = prev.find((t) => t.id === srcTask.id);
       if (!src) return prev;
       const without = prev.filter((t) => t.id !== src.id);
+      // A date RANGE moves by its START (rangeDropDates — the desktop's rule): pulled in where it
+      // is dropped, PUSHED back to two days before its deadline so it leaves Today and comes back
+      // on its own, or rescheduled when dropped past the deadline. Its section follows the day it
+      // now sits on, not the pane: a push onto Tomorrow can land it next week.
+      const t0 = new Date(); t0.setHours(0, 0, 0, 0);
+      const todayIso = dateToISO(t0);
+      const tomorrowIso = dateToISO(addDaysToDate(t0, 1));
+      const range = !isQueueTask && !!(src.startDate && src.deadline) ? rangeDropDates(src, targetDate, todayIso) : null;
+      const rangeAt = range ? (range.startDate ?? range.deadline) : null;
+      const section: SectionId = rangeAt ? (rangeAt <= todayIso ? 'today' : rangeAt === tomorrowIso ? 'tomorrow' : 'next') : targetSection;
       // todayRank is cleared on every move: landing anywhere but Today should not keep a
       // position in Today, and landing ON Today gets a fresh one from applyTodayOrder below.
       const moved: Task = isQueueTask
-        ? { ...src, list: targetList, section: targetSection, todayRank: undefined }
-        : { ...src, list: targetList, section: targetSection, deadline: targetDate, todayRank: undefined };
+        ? { ...src, list: targetList, section, todayRank: undefined }
+        : range
+        ? { ...src, list: targetList, section, startDate: range.startDate, deadline: range.deadline, todayRank: undefined }
+        : { ...src, list: targetList, section, deadline: targetDate, todayRank: undefined };
       // TODAY IS HAND-SEQUENCED — the desktop's rule, the desktop's helper, so the two surfaces
       // cannot drift. A drop on Today rewrites the sequence of the whole band (which spans
       // several (list, section) buckets) rather than one bucket's `order`.
-      if (targetSection === 'today') {
-        const t0 = new Date(); t0.setHours(0, 0, 0, 0);
-        const band = todayBandOf(without, targetList, dateToISO(t0), sortByCP ? makeCpCompare(projects, clients) : null);
+      if (section === 'today') {
+        const band = todayBandOf(without, targetList, todayIso, sortByCP ? makeCpCompare(projects, clients) : null);
         let at: number;
         if (droppedInOwnBand && intendedOverTaskId) {
           const i = band.findIndex((t) => t.id === intendedOverTaskId);
@@ -562,10 +575,10 @@ export default function MobileApp() {
         else at = 0;
         return applyTodayOrder([...without, moved], [...band.slice(0, at), moved, ...band.slice(at)]);
       }
-      const toBucket = without.filter((t) => t.list === targetList && t.section === targetSection).sort((a, b) => a.order - b.order);
+      const toBucket = without.filter((t) => t.list === targetList && t.section === section).sort((a, b) => a.order - b.order);
       let insertAt: number;
       // Deferring into Next OR parking into Hold lands at the top: resurface first.
-      const deferringToNext = (targetSection === 'next' || targetSection === 'hold') && src.section !== targetSection;
+      const deferringToNext = (section === 'next' || section === 'hold') && src.section !== section;
       if (deferringToNext) insertAt = 0;
       else if (droppedInOwnBand && intendedOverTaskId) {
         const idx = toBucket.findIndex((t) => t.id === intendedOverTaskId);
@@ -574,8 +587,8 @@ export default function MobileApp() {
       else insertAt = 0;
       const reorderedTo = [...toBucket.slice(0, insertAt), moved, ...toBucket.slice(insertAt)].map((t, i) => ({ ...t, order: i }));
       const fromOthers = without.filter((t) => t.list === src.list && t.section === src.section && t.id !== src.id).map((t, i) => ({ ...t, order: i }));
-      const untouched = without.filter((t) => !(t.list === src.list && t.section === src.section) && !(t.list === targetList && t.section === targetSection));
-      const sameBucket = src.list === targetList && src.section === targetSection;
+      const untouched = without.filter((t) => !(t.list === src.list && t.section === src.section) && !(t.list === targetList && t.section === section));
+      const sameBucket = src.list === targetList && src.section === section;
       if (sameBucket) return [...untouched, ...reorderedTo];
       return [...untouched, ...fromOthers, ...reorderedTo];
     });
@@ -856,10 +869,11 @@ export default function MobileApp() {
     // The NEXT pane collapses seven days (isos[2..8]) into ONE droppable id, so `date` is
     // isos[2] for every band in it — NOT where the card visually sits. Stamping the deadline
     // from that id silently pulled a task due next Friday back to Sunday just for reordering it.
-    // Inside the Next pane, keep the existing deadline for any task already anchored in that
-    // window; Today/Tomorrow are unambiguous single days and still reschedule as before.
+    // Inside the Next pane, keep the existing dates for any task already anchored in that
+    // window — "dropped where it already sits" (its anchor: a range's start) moves nothing;
+    // Today/Tomorrow are unambiguous single days and still reschedule as before.
     const inNextWindow = !!anchorIso && isos.slice(2).includes(anchorIso);
-    const targetDate = paneIdx === 3 ? 'HOLD@' : paneIdx === 2 && t.deadline && inNextWindow ? t.deadline : (paneIdx === 2 ? date : isos[paneIdx]);
+    const targetDate = paneIdx === 3 ? 'HOLD@' : paneIdx === 2 && anchorIso && inNextWindow ? anchorIso : (paneIdx === 2 ? date : isos[paneIdx]);
     const overTaskId = overId.startsWith('cal:') ? null : overId;
     const droppedInOwnBand = (lastOverCellIdRef.current || cellId).split(':')[2] === t.list;
     dropTask(t, targetDate, targetSection, overTaskId ?? lastOverTaskIdRef.current, droppedInOwnBand);
@@ -1437,14 +1451,15 @@ function TaskSheet({ task, projects, clients, isos, anchor, listSequence, autoFo
 
   const project = task.projectId ? projects.find((p) => p.id === task.projectId) : undefined;
   const client = (task.clientId ?? project?.clientId) ? clients.find((c) => c.id === (task.clientId ?? project?.clientId)) : undefined;
-  // Highlight the chip for the day the task DISPLAYS on. For dated tasks that's the deadline
-  // (overdue absorbs into Today), regardless of a stale section; undated tasks follow section.
-  // Hold first: a held task KEEPS its deadline (that is what makes un-holding lossless), so
-  // the dated branch below would otherwise claim it for Today/Tomorrow/Next — and tapping
-  // "Next" to un-hold it would read as a no-op.
+  // Highlight the chip for the day the task DISPLAYS on. For dated tasks that's the deadline —
+  // a range's START (overdue absorbs into Today) — regardless of a stale section; undated tasks
+  // follow section. Hold first: a held task KEEPS its deadline (that is what makes un-holding
+  // lossless), so the dated branch below would otherwise claim it for Today/Tomorrow/Next — and
+  // tapping "Next" to un-hold it would read as a no-op.
+  const shownOn = anchorOf(task);
   const currentIdx = task.section === 'hold' ? 3
-    : task.deadline
-    ? (task.deadline <= isos[0] ? 0 : task.deadline === isos[1] ? 1 : 2)
+    : shownOn
+    ? (shownOn <= isos[0] ? 0 : shownOn === isos[1] ? 1 : 2)
     : task.section === 'today' ? 0 : task.section === 'tomorrow' ? 1 : 2;
   return (
     // Pull DOWN anywhere, capsules and buttons included, saves and closes; pull UP anywhere

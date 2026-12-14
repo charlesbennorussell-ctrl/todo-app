@@ -1,7 +1,8 @@
 import { Fragment, memo, useState, useCallback, useMemo, useRef, useEffect, useLayoutEffect, createContext, useContext } from 'react';
 import { flushSync } from 'react-dom';
-import { addDaysToDate, dateToISO } from './data';
+import { addDaysToDate, anchorOf, dateToISO, rangeDropDates } from './data';
 import { CHIP_TRACK, ComposeSheet, useAddClient, useAddProject } from './ComposeSheet';
+import { RangeCalendar } from './RangeCalendar';
 import { Capsule, CapsuleTrack } from './Capsules';
 import { motion, AnimatePresence } from 'motion/react';
 import { Plus, X, List, FolderTree, SlidersHorizontal as SettingsIcon, Folder, Trash2, Calendar as CalendarIcon, ChevronLeft, ChevronRight, ArrowUp, LayoutDashboard, SquareKanban, Heart, FileText, Search, ExternalLink, Filter } from 'lucide-react';
@@ -5399,7 +5400,6 @@ function queueOrder(tasks: Task[]): Task[] {
  * remainder only: a hand-placed sequence outranks a grouping preference.
  */
 export function todayBandOf(tasks: Task[], listId: ListId, todayIso: string, cp?: ((a: Task, b: Task) => number) | null): Task[] {
-  const anchorOf = (t: Task) => (t.startDate && t.deadline) ? t.startDate : t.deadline;
   const mine = tasks.filter((t) => t.list === listId && t.type !== 'scheduled' && onBoard(t));
   const dated = mine
     .filter((t) => { const anc = anchorOf(t); return !!anc && anc <= todayIso; })
@@ -5462,7 +5462,7 @@ export function computeCalendarDistribution(tasks: Task[], todayAnchor: Date, ho
   // inward day by day (→ tomorrow → today). Once the range has begun (startDate ≤ today, i.e. we're
   // inside [start, deadline]) TODAY absorbs it so it reads "I need to be working on this now". Plain
   // single-date tasks (deadline only) keep anchoring on the deadline exactly as before.
-  const anchorOf = (t: Task) => (t.startDate && t.deadline) ? t.startDate : t.deadline;
+  // (anchorOf lives in data.ts: the drop handlers and both surfaces share it.)
   for (let off = 0; off < horizonDays; off++) {
     const d = addDaysToDate(todayAnchor, off);
     const iso = dateToISO(d);
@@ -7878,31 +7878,6 @@ function TaskQuickEdit({
     <button onClick={onClick} className="text-[#656464] hover:text-white transition-colors p-0" aria-label="Add"><Plus size={14} /></button>
   );
 
-  // Calendar: simple month view with the deadline highlighted in purple.
-  const [calMonth, setCalMonth] = useState(() => {
-    const d = task.deadline ? new Date(task.deadline + 'T00:00:00') : new Date();
-    return new Date(d.getFullYear(), d.getMonth(), 1);
-  });
-  const monthLabel = calMonth.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' });
-  const firstDow = calMonth.getDay();
-  const daysInMonth = new Date(calMonth.getFullYear(), calMonth.getMonth() + 1, 0).getDate();
-  const cells: { date: Date | null; iso: string | null; inMonth: boolean }[] = [];
-  for (let i = 0; i < firstDow; i++) {
-    const d = new Date(calMonth);
-    d.setDate(-(firstDow - 1 - i));
-    cells.push({ date: d, iso: dateToISO(d), inMonth: false });
-  }
-  for (let i = 1; i <= daysInMonth; i++) {
-    const d = new Date(calMonth.getFullYear(), calMonth.getMonth(), i);
-    cells.push({ date: d, iso: dateToISO(d), inMonth: true });
-  }
-  while (cells.length % 7 !== 0) {
-    const d = new Date(calMonth);
-    d.setMonth(d.getMonth() + 1);
-    d.setDate(cells.length - firstDow - daysInMonth + 1);
-    cells.push({ date: d, iso: dateToISO(d), inMonth: false });
-  }
-
   // Click-off-to-close: the outer overlay catches clicks; the inner panel stops propagation.
   return (
     <motion.div
@@ -8050,60 +8025,18 @@ function TaskQuickEdit({
           </CapsuleTrack>
         </div>
 
-        {/* Month calendar — header + day grid. Selected deadline in purple. */}
-        <div className="px-[31px] pb-6 flex flex-col gap-3">
-          <div className="flex flex-row justify-between items-center text-[#656464]">
-            <button onClick={() => setCalMonth(new Date(calMonth.getFullYear(), calMonth.getMonth() - 1, 1))} className="hover:text-white"><ChevronLeft size={14} /></button>
-            <span className="text-[13px] font-['Untitled_Sans',sans-serif]">{monthLabel}</span>
-            <button onClick={() => setCalMonth(new Date(calMonth.getFullYear(), calMonth.getMonth() + 1, 1))} className="hover:text-white"><ChevronRight size={14} /></button>
-          </div>
-          <div className="grid grid-cols-7 gap-y-2 text-center text-[12px]">
-            {['S','M','T','W','T','F','S'].map((d, i) => (
-              <div key={`dow-${i}`} className="text-[#656464] font-['Untitled_Sans',sans-serif]">{d}</div>
-            ))}
-            {cells.map((c, i) => {
-              const isStart = !!(task.startDate && c.iso === task.startDate);
-              const isEnd = !!(task.deadline && c.iso === task.deadline && task.startDate);
-              const isSingleDate = !!(task.deadline && !task.startDate && c.iso === task.deadline);
-              const isInRange = !!(task.startDate && task.deadline && c.iso && c.iso > task.startDate && c.iso < task.deadline);
-              const isSelected = isStart || isEnd || isSingleDate;
-              const isToday = c.iso === todayIso;
-              const onPick = () => {
-                if (!c.iso) return;
-                // Airbnb-style two-step: first click sets a single date; a second click on a
-                // different date promotes it to a range (start..end). A third click resets.
-                if (task.startDate && task.deadline) {
-                  apply({ startDate: undefined, deadline: c.iso });
-                } else if (task.deadline && c.iso !== task.deadline) {
-                  const a = c.iso < task.deadline ? c.iso : task.deadline;
-                  const b = c.iso < task.deadline ? task.deadline : c.iso;
-                  apply({ startDate: a, deadline: b });
-                } else if (task.deadline === c.iso) {
-                  apply({ deadline: undefined, startDate: undefined });
-                } else {
-                  apply({ deadline: c.iso, startDate: undefined });
-                }
-              };
-              // Background "bar" fills the full cell width during a range so neighbouring
-              // cells visually connect into a single continuous pill. Endpoints render their
-              // own purple circle ON TOP of the bar — the rounded edge merges seamlessly.
-              const barLeft = isStart && !isEnd ? '50%' : '0';
-              const barRight = isEnd && !isStart ? '50%' : '0';
-              const showBar = isInRange || (isStart && !isEnd) || (isEnd && !isStart);
-              return (
-                <div key={`day-${i}`} className="relative h-7 flex items-center justify-center">
-                  {showBar && (
-                    <div className="absolute h-7 inset-y-0 bg-[var(--app-accent)]" style={{ left: barLeft, right: barRight }} />
-                  )}
-                  <button
-                    onClick={onPick}
-                    className={`relative z-10 h-7 w-7 rounded-full flex items-center justify-center transition-colors text-[13px] font-bold ${isSelected ? 'bg-[var(--app-accent)] text-[#1f1f1f]' : isInRange ? 'text-[#1f1f1f]' : isToday ? 'text-[var(--app-accent)]' : c.inMonth ? 'text-white hover:bg-white/10 font-normal' : 'text-[#454545] hover:bg-white/[0.03] font-normal'}`}
-                  >
-                    {c.date?.getDate()}
-                  </button>
-                </div>
-              );
-            })}
+        {/* The range calendar — the one the compose sheet uses. Click a day for the deadline, then
+            drag the pill's arrow back to the day the work starts (or click the arrow, then that
+            day). These edits never close the panel, even in quick mode: a range takes more than
+            one click to make. -mx: the calendar keeps a gutter for the start handle's tab. */}
+        <div className="px-[31px] pb-6">
+          <div className="-mx-[14px]">
+            <RangeCalendar
+              start={task.startDate}
+              end={task.deadline}
+              todayIso={todayIso}
+              onChange={(s, e) => onUpdateTask(task.id, { startDate: e ? s : undefined, deadline: e })}
+            />
           </div>
         </div>
       </motion.div>
@@ -8962,13 +8895,15 @@ export default function App() {
   const updateTask = useCallback((id: string, patch: Partial<Omit<Task, 'id' | 'order'>>) => {
     setTasks((prev) => prev.map((t) => {
       if (t.id !== id) return t;
-      // Leaving its Today band — in TIME (section, deadline) or by CATEGORY (list; each category
-      // is its own band) — gives up a task's hand-placed spot there. Otherwise a task sent to
-      // Next would drag its old position back the day it returns, and one moved to another
-      // category would arrive ranked and jump to the top of that band. Dragging inside Today
-      // re-ranks the whole band, so this only covers the panels and the date shortcuts.
+      // Leaving its Today band — in TIME (section, deadline, a range's start) or by CATEGORY
+      // (list; each category is its own band) — gives up a task's hand-placed spot there.
+      // Otherwise a task sent to Next would drag its old position back the day it returns, and
+      // one moved to another category would arrive ranked and jump to the top of that band.
+      // Dragging inside Today re-ranks the whole band, so this only covers the panels and the
+      // date shortcuts.
       const leftBand = ('section' in patch && patch.section !== t.section)
         || ('deadline' in patch && patch.deadline !== t.deadline)
+        || ('startDate' in patch && patch.startDate !== t.startDate)
         || ('list' in patch && patch.list !== t.list);
       return leftBand ? { ...t, ...patch, todayRank: undefined } : { ...t, ...patch };
     }));
@@ -9015,17 +8950,25 @@ export default function App() {
       const todayIso = dateToISO(today);
       const tomorrowDate = new Date(today); tomorrowDate.setDate(today.getDate() + 1);
       const tomorrowIso = dateToISO(tomorrowDate);
-      let section: SectionId;
-      if (iso <= todayIso) section = 'today';
-      else if (iso === tomorrowIso) section = 'tomorrow';
-      else section = 'next';
-      return { ...t, deadline: iso, section };
+      const sectionOf = (d: string): SectionId => (d <= todayIso ? 'today' : d === tomorrowIso ? 'tomorrow' : 'next');
+      // A date RANGE. Picking a day moves it the way dropping it on that day does
+      // (rangeDropDates: "Tomorrow" on a range in Today is a push, back to two days before its
+      // deadline); nudging the date by a day moves the deadline and keeps the start while it
+      // still comes first. The section follows the day it now sits on — its start. A move in
+      // time gives up a hand-placed spot in Today, as updateTask does.
+      if (t.startDate && t.deadline) {
+        const r = kind === 'shiftBack' || kind === 'shiftForward'
+          ? { startDate: t.startDate < iso ? t.startDate : undefined, deadline: iso }
+          : rangeDropDates(t, iso, todayIso);
+        return { ...t, ...r, section: sectionOf(r.startDate ?? r.deadline), todayRank: undefined };
+      }
+      return { ...t, deadline: iso, section: sectionOf(iso) };
     }));
   }, []);
   // Card date-chip dispatcher: 'remove' clears the deadline; everything else reuses the
   // list view's rescheduleTaskTo semantics (section follows the new date).
   const rescheduleOrClearDate = useCallback((id: string, kind: CardDateAction) => {
-    if (kind === 'remove') updateTask(id, { deadline: undefined });
+    if (kind === 'remove') updateTask(id, { deadline: undefined, startDate: undefined });
     else rescheduleTaskTo(id, kind);
   }, [updateTask, rescheduleTaskTo]);
 
@@ -10925,7 +10868,7 @@ export default function App() {
         // is not rescheduling. The CALENDAR view's cells are real single days and must keep
         // rescheduling, hence the mode check. `anchorOf`: a date-RANGE task is placed by its
         // startDate, so that — not the deadline — says where it currently sits.
-        const dropAnchorIso = (srcTask.startDate && srcTask.deadline) ? srcTask.startDate : srcTask.deadline;
+        const dropAnchorIso = anchorOf(srcTask);
         const isFocusNextAggregate = mode === 'focus' && !isNextWeekDrop && targetSection === 'next';
         const keepExistingDeadline = isFocusNextAggregate && !!dropAnchorIso && dropAnchorIso > tomorrowIso;
         // Which band did the user actually release in? Only a drop within the task's OWN
@@ -10934,19 +10877,35 @@ export default function App() {
         setTasks((prev) => {
           // Remove source first so it can't be double-counted.
           const without = prev.filter((t) => t.id !== srcTask.id);
+          // The task as it is NOW, not as the drag picked it up (a replayed or remote edit may
+          // have landed since).
+          const src = prev.find((t) => t.id === srcTask.id) ?? srcTask;
+          // A date RANGE moves by its START, never by losing its deadline (rangeDropDates):
+          // pulled in where it is dropped, PUSHED back to two days before its deadline (so it
+          // leaves Today and comes back on its own as the deadline nears), or rescheduled when
+          // dropped past the deadline. Its section follows the day it now sits on rather than
+          // the column it was dropped in: a push onto Tomorrow can land it next week.
+          const todayIsoNow = dateToISO(today);
+          const range = !isQueueTask && !keepExistingDeadline && !!(src.startDate && src.deadline)
+            ? rangeDropDates(src, targetDate, todayIsoNow)
+            : null;
+          const rangeAt = range ? (range.startDate ?? range.deadline) : null;
+          const section: SectionId = rangeAt ? (rangeAt <= todayIsoNow ? 'today' : rangeAt === tomorrowIso ? 'tomorrow' : 'next') : targetSection;
           // Rule A vs B: rewrite deadline only when the source already had one. Queue tasks
           // keep their (undefined) deadline so they stay in the auto-distributed queue.
           // todayRank is cleared on every move: landing anywhere but Today should not keep a
           // position in Today, and landing ON Today gets a fresh one from applyTodayOrder below.
           const moved: Task = isQueueTask
-            ? { ...srcTask, list: targetList, section: targetSection, todayRank: undefined }
-            : { ...srcTask, list: targetList, section: targetSection, deadline: keepExistingDeadline ? srcTask.deadline : targetDate, todayRank: undefined };
+            ? { ...src, list: targetList, section, todayRank: undefined }
+            : range
+            ? { ...src, list: targetList, section, startDate: range.startDate, deadline: range.deadline, todayRank: undefined }
+            : { ...src, list: targetList, section, deadline: keepExistingDeadline ? src.deadline : targetDate, todayRank: undefined };
           // TODAY IS HAND-SEQUENCED, so a drop there rewrites the sequence of the whole band
           // rather than the `order` of one (list, section) bucket — the column is assembled from
           // several of those and no single `order` run can describe it. Same insert rules as
           // everywhere else: onto a card in your own band puts you above it, into the band's
           // empty space puts you last, anywhere else puts you on top.
-          if (targetSection === 'today') {
+          if (section === 'today') {
             const band = todayBandOf(without, targetList, dateToISO(today), sortByCP ? makeCpCompare(projects, clients) : null);
             let at: number;
             // droppedInOwnBand's own declaration sits further down, inside the bucket path
@@ -10960,7 +10919,7 @@ export default function App() {
             return applyTodayOrder([...without, moved], [...band.slice(0, at), moved, ...band.slice(at)]);
           }
           // Build the destination bucket without the source.
-          const toBucket = without.filter((t) => t.list === targetList && t.section === targetSection).sort((a, b) => a.order - b.order);
+          const toBucket = without.filter((t) => t.list === targetList && t.section === section).sort((a, b) => a.order - b.order);
           // Insert position (per user spec): positional control ONLY when the card is
           // released inside its OWN category band —
           //   - own band, on a card          → before that card (displace)
@@ -10969,7 +10928,7 @@ export default function App() {
           //     in the middle"
           //   - deferring today/tomorrow → Next always lands at the top (resurface first)
           let insertAt: number;
-          const deferringToNext = targetSection === 'next' && srcTask.section !== 'next';
+          const deferringToNext = section === 'next' && src.section !== 'next';
           const droppedInOwnBand = droppedListId === targetList;
           if (deferringToNext) {
             insertAt = 0;
@@ -10982,10 +10941,10 @@ export default function App() {
             insertAt = 0;
           }
           const reorderedTo = [...toBucket.slice(0, insertAt), moved, ...toBucket.slice(insertAt)].map((t, i) => ({ ...t, order: i }));
-          const fromOthers = without.filter((t) => t.list === srcTask.list && t.section === srcTask.section && t.id !== srcTask.id).map((t, i) => ({ ...t, order: i }));
-          const untouched = without.filter((t) => !(t.list === srcTask.list && t.section === srcTask.section) && !(t.list === targetList && t.section === targetSection));
+          const fromOthers = without.filter((t) => t.list === src.list && t.section === src.section && t.id !== src.id).map((t, i) => ({ ...t, order: i }));
+          const untouched = without.filter((t) => !(t.list === src.list && t.section === src.section) && !(t.list === targetList && t.section === section));
           // sameBucket short-circuit: don't double-include `fromOthers` AND `reorderedTo`.
-          const sameBucket = srcTask.list === targetList && srcTask.section === targetSection;
+          const sameBucket = src.list === targetList && src.section === section;
           if (sameBucket) {
             return [...untouched, ...reorderedTo];
           }
@@ -14525,6 +14484,7 @@ export default function App() {
               projectId: p.projectId,
               clientId: p.clientId,
               deadline: p.deadline,
+              startDate: p.startDate,
               createdAt: Date.now(),
             });
             if (!keepOpen) setComposeOpen(false);
